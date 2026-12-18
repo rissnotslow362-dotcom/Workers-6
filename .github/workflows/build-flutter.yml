@@ -1,4 +1,4 @@
-name: Build-Android-Flutter
+name: BEBAS NAMA APA AJA
 
 on:
   workflow_dispatch:
@@ -14,27 +14,42 @@ on:
         type: string
 
 env:
+  BUILD_ENV_TAG: env-assets-v1
   FLUTTER_VERSION_POOL: |
-    3.32.5
     3.32.0
+    3.32.5
     3.35.0
     3.38.0
     3.47.0
+    3.47.6
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL \
+            /usr/local/.ghcup /usr/share/swift
+          sudo apt-get clean
+          docker system prune -af || true
+          df -h /
 
       - name: Download Project ZIP
         run: |
           URL=$(echo '${{ inputs.payload }}' | jq -r '.zipAssetUrl')
           curl -L \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Authorization: token ${{ secrets.GH_PAT }}" \
             -H "Accept: application/octet-stream" \
             -o project.zip "$URL"
 
@@ -49,15 +64,15 @@ jobs:
 
           PUBSPEC=$(find project -type f -iname "pubspec.yaml" | head -1)
           if [ -z "$PUBSPEC" ]; then
-            echo "pubspec.yaml tidak ditemukan di dalam ZIP"
+            echo "pubspec.yaml not found in archive"
             ls -la project/
             exit 1
           fi
 
           PROJECT_ROOT=$(cd "$(dirname "$PUBSPEC")" && pwd)
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> $GITHUB_ENV
-          echo "Proyek ditemukan di: $PROJECT_ROOT"
-          echo "Struktur:"
+          echo "Project root: $PROJECT_ROOT"
+          echo "Files:"
           ls -la "$PROJECT_ROOT/" | head -15
 
       - name: Clean Stale Build Cache
@@ -69,7 +84,7 @@ jobs:
             find . -iname "local.properties" -delete
             find . -iname "pubspec.lock" -delete
           else
-            echo "Error: Direktori $TARGET_DIR tidak ditemukan."
+            echo "Error: target dir not found."
             exit 1
           fi
 
@@ -80,35 +95,41 @@ jobs:
             find "$ANDROID_RES/mipmap-"* -type f \( -name "*.jpg" -o -name "*.jpeg" \) 2>/dev/null | while read jpg_file; do
               png_file="${jpg_file%.*}.png"
               if [ -f "$png_file" ]; then
-                echo "Removing duplicate JPG: $jpg_file (PNG exists)"
+                echo "Removing duplicate JPG: $jpg_file"
                 rm -f "$jpg_file"
               fi
             done
-            echo "✅ Duplicate icon cleanup complete"
+            echo "Icon dedup complete"
           else
-            echo "Android resources directory not found, skipping cleanup"
+            echo "Android resources not found, skipping"
           fi
-      
+
       - name: Fix Fake PNG Icons (actually JPEG)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
           ANDROID_RES="${{ env.PROJECT_ROOT }}/android/app/src/main/res"
           if [ -d "$ANDROID_RES" ]; then
+            pip install --quiet pillow
+            cat > /tmp/fix_png.py << 'PYEOF'
+          import os, sys
+          from PIL import Image
+          f = sys.argv[1]
+          Image.open(f).convert('RGBA').save(f + '.tmp.png', 'PNG')
+          os.replace(f + '.tmp.png', f)
+          PYEOF
             find "$ANDROID_RES" -iname "*.png" | while read -r f; do
               FTYPE=$(file -b "$f")
               if echo "$FTYPE" | grep -qi "jpeg"; then
-                echo "Converting fake PNG (actually JPEG): $f"
-                convert "$f" "$f.real.png"
-                mv "$f.real.png" "$f"
+                echo "Converting fake PNG: $f"
+                python3 /tmp/fix_png.py "$f"
               fi
             done
-            echo "✅ Icon format check complete"
+            echo "Icon format check complete"
           fi
-      
+
       - name: Fix Android SDK Path
         run: |
           echo "sdk.dir=$ANDROID_HOME" > "${{ env.PROJECT_ROOT }}/android/local.properties"
-          echo "Isi local.properties:"
+          echo "local.properties contents:"
           cat "${{ env.PROJECT_ROOT }}/android/local.properties"
 
       - name: Normalize Gradle Kotlin DSL Syntax
@@ -124,137 +145,97 @@ jobs:
             echo "=== build.gradle.kts after normalize ==="
             cat "$GRADLE_KTS"
           fi
-      
+
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Install NDK and SDK Platforms
+      - name: Restore Android SDK Extras
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-            --sdk_root=$ANDROID_HOME "cmdline-tools;latest" 2>&1 | tail -3 || true
+          TAG="${{ env.BUILD_ENV_TAG }}"
+          SDK_BASE=/usr/local/lib/android/sdk
 
-          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-            --sdk_root=$ANDROID_HOME \
-            "ndk;27.0.12077973" \
-            "ndk;28.2.13676358" \
-            "build-tools;34.0.0" \
-            "build-tools;35.0.0" \
-            "build-tools;36.0.0" \
-            "platforms;android-33" \
-            "platforms;android-34" \
-            "platforms;android-35" \
-            "platforms;android-36" \
-            "cmake;3.22.1" 2>&1 | tail -5 || true
+          echo "Restoring SDK platforms..."
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" &>/dev/null; then
+            echo "Release '$TAG' not found in this repo."
+            echo "Ensure release '$TAG' exists with SDK assets uploaded."
+            echo "Continuing without SDK restore (using runner default SDK)."
+            exit 0
+          fi
+          gh release download "$TAG" \
+            --pattern "android-sdk-platforms.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir /tmp/ --clobber 2>/dev/null || {
+            echo "Asset android-sdk-platforms.tar.gz not found in release '$TAG', skip platforms restore"
+          }
 
-          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-            --sdk_root=$ANDROID_HOME \
-            "platforms;android-37" 2>&1 | tail -3 || true
-
-          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
-            for VARIANT in "android-37.0" "android-37.1" "android-37.2-beta1" "android-37.2" "android-37.2-beta2"; do
-              if [ -d "$ANDROID_HOME/platforms/$VARIANT" ]; then
-                echo "Menyalin $VARIANT ke android-37..."
-                cp -r "$ANDROID_HOME/platforms/$VARIANT" "$ANDROID_HOME/platforms/android-37"
-                if [ -f "$ANDROID_HOME/platforms/android-37/package.xml" ]; then
-                  sed -i 's|<api-level>[0-9.]*</api-level>|<api-level>37</api-level>|g' \
-                    "$ANDROID_HOME/platforms/android-37/package.xml" || true
-                  sed -i 's|<codename>[^<]*</codename>|<codename></codename>|g' \
-                    "$ANDROID_HOME/platforms/android-37/package.xml" || true
-                  sed -i -E 's/path="platforms;android-37[^"]*"/path="platforms;android-37"/g' \
-                    "$ANDROID_HOME/platforms/android-37/package.xml" || true
-                  echo "package.xml diupdate untuk android-37"
-                fi
-                echo "Copy selesai: android-37 dari $VARIANT"
-                break
-              fi
-            done
+          mkdir -p /tmp/sdk-restore/platforms /tmp/sdk-restore/build-tools
+          if [ -f /tmp/android-sdk-platforms.tar.gz ]; then
+            tar -xzf /tmp/android-sdk-platforms.tar.gz \
+              -C /tmp/sdk-restore/ \
+              --no-same-owner 2>/dev/null || true
+            rm -f /tmp/android-sdk-platforms.tar.gz
           fi
 
-          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
-            echo "sdkmanager dan copy gagal, mencoba wget dari Google..."
-            SDK37_INSTALLED=false
-
-            for ZIP_NAME in "platform-37_r01.zip" "android-37_r01.zip" "platform-37_r02.zip"; do
-              wget -q --timeout=60 \
-                "https://dl.google.com/android/repository/${ZIP_NAME}" \
-                -O /tmp/android-37.zip 2>/dev/null || true
-
-              if [ -f /tmp/android-37.zip ] && [ -s /tmp/android-37.zip ]; then
-                FILE_TYPE=$(file /tmp/android-37.zip | grep -i "zip\|archive" || true)
-                if [ -n "$FILE_TYPE" ]; then
-                  echo "Download berhasil: ${ZIP_NAME}"
-                  mkdir -p /tmp/android-37-extracted
-                  unzip -qq /tmp/android-37.zip -d /tmp/android-37-extracted 2>/dev/null || true
-                  INNER=$(find /tmp/android-37-extracted -maxdepth 1 -mindepth 1 -type d | head -1)
-                  if [ -n "$INNER" ]; then
-                    mkdir -p "$ANDROID_HOME/platforms/android-37"
-                    cp -r "$INNER/." "$ANDROID_HOME/platforms/android-37/"
-                    SDK37_INSTALLED=true
-                    echo "SDK 37 berhasil di-install via wget"
-                    break
-                  fi
-                fi
-              fi
-              rm -f /tmp/android-37.zip
-            done
-
-            if [ "$SDK37_INSTALLED" = false ]; then
-              echo "Semua URL wget gagal, mencoba ssl.google.com..."
-              for ZIP_NAME in "platform-37_r01.zip" "android-37_r01.zip"; do
-                wget -q --timeout=60 \
-                  "https://dl-ssl.google.com/android/repository/${ZIP_NAME}" \
-                  -O /tmp/android-37.zip 2>/dev/null || true
-
-                if [ -f /tmp/android-37.zip ] && [ -s /tmp/android-37.zip ]; then
-                  FILE_TYPE=$(file /tmp/android-37.zip | grep -i "zip\|archive" || true)
-                  if [ -n "$FILE_TYPE" ]; then
-                    echo "Download berhasil dari ssl mirror: ${ZIP_NAME}"
-                    mkdir -p /tmp/android-37-extracted2
-                    unzip -qq /tmp/android-37.zip -d /tmp/android-37-extracted2 2>/dev/null || true
-                    INNER=$(find /tmp/android-37-extracted2 -maxdepth 1 -mindepth 1 -type d | head -1)
-                    if [ -n "$INNER" ]; then
-                      mkdir -p "$ANDROID_HOME/platforms/android-37"
-                      cp -r "$INNER/." "$ANDROID_HOME/platforms/android-37/"
-                      SDK37_INSTALLED=true
-                      echo "SDK 37 berhasil di-install via ssl mirror"
-                      break
-                    fi
-                  fi
-                fi
-                rm -f /tmp/android-37.zip
-              done
+          for dir in /tmp/sdk-restore/platforms/*/; do
+            [ -d "$dir" ] || continue
+            name=$(basename "$dir")
+            if [ ! -d "$SDK_BASE/platforms/$name" ]; then
+              sudo cp -r "$dir" "$SDK_BASE/platforms/$name"
+              echo "Installed platform: $name"
+            else
+              echo "Platform $name already exists in runner, skip"
             fi
+          done
 
-            if [ "$SDK37_INSTALLED" = false ]; then
-              echo "SDK 37 tidak tersedia dari semua sumber, fallback downgrade ke SDK 36..."
-              for gradle_file in "${{ env.PROJECT_ROOT }}/android/app/build.gradle.kts" "${{ env.PROJECT_ROOT }}/android/app/build.gradle"; do
-                [ -f "$gradle_file" ] || continue
-                sed -i 's/compileSdk\s*=\s*37/compileSdk = 36/g' "$gradle_file" || true
-                sed -i 's/targetSdk\s*=\s*37/targetSdk = 36/g' "$gradle_file" || true
-                sed -i 's/compileSdkVersion\s*37/compileSdkVersion 36/g' "$gradle_file" || true
-                sed -i 's/targetSdkVersion\s*37/targetSdkVersion 36/g' "$gradle_file" || true
-                echo "Fallback: compileSdk/targetSdk diturunkan ke 36 di $gradle_file"
-                break
-              done
+          for dir in /tmp/sdk-restore/build-tools/*/; do
+            name=$(basename "$dir")
+            if [ ! -d "$SDK_BASE/build-tools/$name" ]; then
+              sudo cp -r "$dir" "$SDK_BASE/build-tools/$name"
+              echo "Installed build-tools: $name"
+            else
+              echo "build-tools $name already exists in runner, skip"
             fi
-          else
-            echo "SDK 37 sudah tersedia"
+          done
+          rm -rf /tmp/sdk-restore
+
+          echo "Restoring NDK 27..."
+          gh release download "$TAG" \
+            --pattern "android-ndk-27.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir /tmp/ --clobber 2>/dev/null && \
+          mkdir -p "$SDK_BASE/ndk" && \
+          tar -xzf /tmp/android-ndk-27.tar.gz \
+            -C "$SDK_BASE/ndk/" \
+            --no-same-owner 2>/dev/null || true && \
+          rm -f /tmp/android-ndk-27.tar.gz && \
+          echo "NDK 27 restored" || echo "NDK 27 not available in release, skip"
+
+          echo "Restoring NDK 28..."
+          gh release download "$TAG" \
+            --pattern "android-ndk-28.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir /tmp/ --clobber 2>/dev/null && \
+          mkdir -p "$SDK_BASE/ndk" && \
+          tar -xzf /tmp/android-ndk-28.tar.gz \
+            -C "$SDK_BASE/ndk/" \
+            --no-same-owner 2>/dev/null || true && \
+          rm -f /tmp/android-ndk-28.tar.gz && \
+          echo "NDK 28 restored" || echo "NDK 28 not available in release, skip"
+
+          echo "=== Available SDK Platforms ==="
+          ls "$ANDROID_HOME/platforms/" 2>/dev/null || echo "(none)"
+          echo "=== Available NDK ==="
+          ls "$ANDROID_HOME/ndk/" 2>/dev/null | head -5 || echo "(none)"
+
+          if [ -d "$ANDROID_HOME/platforms/android-37" ]; then
             sed -i -E 's/path="platforms;android-37[^"]*"/path="platforms;android-37"/g' \
               "$ANDROID_HOME/platforms/android-37/package.xml" 2>/dev/null || true
-          fi
-
-          echo "=== SDK Platforms tersedia ==="
-          ls "$ANDROID_HOME/platforms/" 2>/dev/null || echo "(tidak ada)"
-
-          echo "=== Verifikasi android-37 ==="
-          if [ -d "$ANDROID_HOME/platforms/android-37" ]; then
-            echo "android-37 ADA"
-            ls "$ANDROID_HOME/platforms/android-37/" | head -10
-          else
-            echo "android-37 TIDAK ADA"
+            echo "android-37 ready"
           fi
 
       - name: Detect Min SDK Requirement
@@ -263,16 +244,12 @@ jobs:
           PUBSPEC_PATH: ${{ env.PROJECT_ROOT }}/pubspec.yaml
         run: |
           MIN_SDK=$(python3 << 'PYEOF'
-          import re
-          import sys
-          import os
+          import re, sys, os
 
           pubspec_path = os.environ.get('PUBSPEC_PATH')
-
           try:
               with open(pubspec_path) as f:
                   content = f.read()
-
               in_env = False
               for line in content.split('\n'):
                   if re.match(r'^environment\s*:', line):
@@ -281,17 +258,15 @@ jobs:
                   if in_env:
                       if line and not line[0].isspace() and not line.startswith('#'):
                           break
-                      m = re.match(r'^\s+sdk\s*:\s*["\']?[>=^~\s]*(\d+\.\d+)', line)
+                      m = re.match(r'^\s+sdk\s*:\s*["\']?[>=^~\s]*(\d+\.\d+(?:\.\d+)?)', line)
                       if m:
                           print(m.group(1))
                           sys.exit(0)
-
               print("3.8")
-          except Exception as e:
+          except Exception:
               print("3.8")
           PYEOF
           )
-
           echo "min_sdk=$MIN_SDK" >> $GITHUB_OUTPUT
           echo "Detected min SDK: $MIN_SDK"
 
@@ -307,35 +282,104 @@ jobs:
 
           def sdk_key(s):
               try:
-                  parts = [int(p) for p in s.split('.')[:2]]
-                  return (parts[0], parts[1] if len(parts) > 1 else 0)
+                  parts = [int(p) for p in s.split('.')[:3]]
+                  while len(parts) < 3:
+                      parts.append(0)
+                  return tuple(parts)
               except Exception:
-                  return (3, 8)
+                  return (3, 8, 0)
 
           compat_map = {
-              "3.8": ["3.32.5", "3.32.0", "3.35.0", "3.38.0", "3.47.0"],
-              "3.9": ["3.32.5", "3.35.0", "3.38.0", "3.47.0"],
-              "3.10": ["3.35.0", "3.38.0", "3.47.0"],
-              "3.11": ["3.38.0", "3.47.0"],
-              "3.12": ["3.47.0"],
-              "3.13": ["3.47.0"],
+              "3.8":   ["3.32.0", "3.32.5", "3.35.0", "3.38.0", "3.47.0", "3.47.6"],
+              "3.8.0": ["3.32.0", "3.32.5", "3.35.0", "3.38.0", "3.47.0", "3.47.6"],
+              "3.8.1": ["3.32.5", "3.35.0", "3.38.0", "3.47.0", "3.47.6"],
+              "3.9":   ["3.32.5", "3.35.0", "3.38.0", "3.47.0", "3.47.6"],
+              "3.10":  ["3.35.0", "3.38.0", "3.47.0", "3.47.6"],
+              "3.11":  ["3.38.0", "3.47.0", "3.47.6"],
+              "3.12":  ["3.47.0", "3.47.6"],
+              "3.13":  ["3.47.0", "3.47.6"],
           }
 
           if min_sdk in compat_map:
               candidates = compat_map[min_sdk]
-          elif sdk_key(min_sdk) < (3, 8):
-              candidates = ["3.32.0", "3.32.5", "3.35.0", "3.38.0", "3.47.0"]
+          elif sdk_key(min_sdk) < (3, 8, 0):
+              candidates = ["3.32.0", "3.32.5", "3.35.0", "3.38.0", "3.47.0", "3.47.6"]
           else:
-              candidates = ["3.47.0"]
+              candidates = ["3.47.0", "3.47.6"]
           print(" ".join(candidates))
           PYEOF
           )
-
           echo "candidates=$CANDIDATES" >> $GITHUB_OUTPUT
           echo "FLUTTER_CANDIDATES=$CANDIDATES" >> $GITHUB_ENV
           echo "Selected Flutter versions: $CANDIDATES"
 
-      - name: Tune JVM Memory untuk Gradle
+      - name: Setup Dart SDK
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Activate FVM and Detect Cache Dir
+        run: |
+          dart pub global activate fvm
+          echo "$HOME/.pub-cache/bin" >> $GITHUB_PATH
+
+          FVM_CACHE_DIR=""
+          for CANDIDATE in \
+            "$HOME/.fvm/versions" \
+            "$HOME/fvm/versions" \
+            "/root/.fvm/versions" \
+            "/home/runner/.fvm/versions"; do
+            if [ -d "$CANDIDATE" ]; then
+              FVM_CACHE_DIR="$CANDIDATE"
+              break
+            fi
+          done
+
+          if [ -z "$FVM_CACHE_DIR" ]; then
+            FVM_CACHE_DIR="$HOME/.fvm/versions"
+            mkdir -p "$FVM_CACHE_DIR"
+          fi
+
+          echo "FVM_CACHE_DIR=$FVM_CACHE_DIR" >> $GITHUB_ENV
+          echo "FVM cache dir: $FVM_CACHE_DIR"
+
+      - name: Restore Flutter Versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ env.BUILD_ENV_TAG }}"
+          CANDIDATES="${{ env.FLUTTER_CANDIDATES }}"
+          FVM_CACHE_DIR="${{ env.FVM_CACHE_DIR }}"
+
+          mkdir -p "$FVM_CACHE_DIR"
+
+          for VER in $CANDIDATES; do
+            if [ -d "$FVM_CACHE_DIR/$VER" ]; then
+              echo "Flutter $VER already exists, skip"
+              continue
+            fi
+
+            echo "Restoring Flutter $VER from release $TAG..."
+            gh release download "$TAG" \
+              --pattern "fvm-${VER}.tar.gz" \
+              --repo "$GITHUB_REPOSITORY" \
+              --dir /tmp/ \
+              --clobber 2>/dev/null || {
+              echo "fvm-${VER}.tar.gz not found in release, will install fresh when needed"
+              continue
+            }
+
+            if [ -f "/tmp/fvm-${VER}.tar.gz" ]; then
+              tar -xzf "/tmp/fvm-${VER}.tar.gz" -C "$FVM_CACHE_DIR/"
+              rm -f "/tmp/fvm-${VER}.tar.gz"
+              echo "Flutter $VER restored to $FVM_CACHE_DIR"
+            fi
+          done
+
+          echo "=== Available Flutter versions ==="
+          ls "$FVM_CACHE_DIR/" 2>/dev/null || echo "(empty)"
+
+      - name: Tune JVM Memory for Gradle
         working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           mkdir -p android
@@ -344,42 +388,6 @@ jobs:
           echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=2g -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError" >> android/gradle.properties
           sed -i '/org.gradle.daemon/d' android/gradle.properties
           echo "org.gradle.daemon=false" >> android/gradle.properties
-          sed -i '/android.useAndroidX/d' android/gradle.properties
-          echo "android.useAndroidX=true" >> android/gradle.properties
-          sed -i '/android.enableJetifier/d' android/gradle.properties
-          echo "android.enableJetifier=true" >> android/gradle.properties
-          echo "=== gradle.properties ==="; cat android/gradle.properties
-
-      - name: Setup Initial Flutter and FVM
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: 3.32.0
-          channel: stable
-          cache: true
-
-      - name: Install FVM for Version Switching
-        run: |
-          dart pub global activate fvm
-          export PATH="$PATH:$HOME/.pub-cache/bin"
-          fvm releases
-
-      - name: GitHub Local Properties Setup
-        working-directory: ${{ env.PROJECT_ROOT }}
-        run: |
-          mkdir -p android
-          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
-          FLUTTER_ROOT_PATH=$(flutter --version --machine 2>/dev/null \
-            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('flutterRoot',''))" \
-            2>/dev/null || echo "")
-          if [ -z "$FLUTTER_ROOT_PATH" ]; then
-            FLUTTER_ROOT_PATH=$(dirname $(dirname $(which flutter 2>/dev/null || echo "/opt/flutter/bin/flutter")))
-          fi
-          if [ -n "$FLUTTER_ROOT_PATH" ] && [ -d "$FLUTTER_ROOT_PATH/bin" ]; then
-            echo "flutter.sdk=$FLUTTER_ROOT_PATH" >> android/local.properties
-          fi
-          echo "=== local.properties ==="; cat android/local.properties
-          echo "=== SDK Platforms ==="; ls "$ANDROID_HOME/platforms/" 2>/dev/null || echo "(kosong)"
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses --sdk_root=$ANDROID_HOME 2>/dev/null || true
 
       - name: Write Build Helper Script
         working-directory: ${{ env.PROJECT_ROOT }}
@@ -400,8 +408,7 @@ jobs:
                   content = re.sub(
                       r'(dependencies:\s*\n)',
                       r'\1  font_awesome_flutter: "' + fa_ver + '"\n',
-                      content,
-                      count=1
+                      content, count=1
                   )
               if 'dependency_overrides:' not in content:
                   content = content.rstrip() + '\n\ndependency_overrides:\n  font_awesome_flutter: "' + fa_ver + '"\n'
@@ -411,46 +418,175 @@ jobs:
                       tail = re.sub(
                           r'(^\s*font_awesome_flutter\s*:\s*).*$',
                           lambda m: m.group(1) + '"' + fa_ver + '"',
-                          tail,
-                          count=1,
-                          flags=re.M
+                          tail, count=1, flags=re.M
                       )
                   else:
                       tail = re.sub(r'\n', '\n  font_awesome_flutter: "' + fa_ver + '"\n', tail, count=1)
                   content = head + sep + tail
               with open(pubspec_path, 'w') as f:
                   f.write(content)
-              print(f"Pinned font_awesome_flutter to exact {fa_ver} (dependencies + dependency_overrides)")
+              print(f"Pinned font_awesome_flutter to {fa_ver}")
 
-          def pin_overrides(flutter_ver="3.47.0"):
+          def pin_pkg(pkg_name, version):
               pubspec_path = "pubspec.yaml"
               if not os.path.exists(pubspec_path):
                   return
               with open(pubspec_path) as f:
                   content = f.read()
-              if flutter_ver == "3.47.0":
-                  overrides_to_add = {
+              if 'dependency_overrides:' not in content:
+                  content = content.rstrip() + f'\n\ndependency_overrides:\n  {pkg_name}: {version}\n'
+              else:
+                  if re.search(rf'^\s+{re.escape(pkg_name)}\s*:', content, re.M):
+                      content = re.sub(
+                          rf'(^\s*{re.escape(pkg_name)}\s*:\s*).*$',
+                          lambda m: m.group(1) + version,
+                          content, count=1, flags=re.M
+                      )
+                  else:
+                      content = re.sub(
+                          r'(dependency_overrides:\s*\n)',
+                          lambda m: m.group(1) + f'  {pkg_name}: {version}\n',
+                          content
+                      )
+              with open(pubspec_path, 'w') as f:
+                  f.write(content)
+              print(f"Pinned {pkg_name} to {version}")
+
+          def pin_overrides(flutter_ver="3.47.0"):
+              pubspec_path = "pubspec.yaml"
+              lock_path = "pubspec.lock"
+              if not os.path.exists(pubspec_path):
+                  return
+              with open(pubspec_path) as f:
+                  content = f.read()
+              lock_content = ""
+              if os.path.exists(lock_path):
+                  with open(lock_path) as f:
+                      lock_content = f.read()
+
+              def is_used(pkg):
+                  if re.search(rf'^\s+{re.escape(pkg)}\s*:', content, re.M):
+                      return True
+                  if lock_content and re.search(rf'^\s+{re.escape(pkg)}:\s*$', lock_content, re.M):
+                      return True
+                  return False
+
+              if flutter_ver in ("3.47.0", "3.47.6"):
+                  nip_uses_win32_5 = False
+                  nip_match = re.search(
+                      r'network_info_plus\s*:\s*[\^~\'">=<\s]*(\d+)\.', content, re.M
+                  )
+                  if nip_match and int(nip_match.group(1)) <= 7:
+                      nip_uses_win32_5 = True
+                  if not nip_uses_win32_5 and lock_content:
+                      nip_lock = re.search(
+                          r'network_info_plus:\n(?:.*\n)*?.*?version:\s*"(\d+)\.',
+                          lock_content
+                      )
+                      if nip_lock and int(nip_lock.group(1)) <= 7:
+                          nip_uses_win32_5 = True
+
+                
+                  if nip_uses_win32_5:
+                      print("Compat tier A selected")
+                      win32_range     = '">=5.10.0 <6.0.0"'
+                      win32_reg_range = '">=1.1.5 <2.0.0"'
+                  else:
+                      print("Compat tier B selected")
+                      win32_range     = '">=6.0.0 <6.4.0"'
+                      win32_reg_range = '">=3.0.0 <4.0.0"'
+
+                  if nip_uses_win32_5:
+                      pip_range = '">=9.0.0 <10.0.0"'
+                      dip_range = '">=9.0.0 <10.1.0"'
+                  else:
+                      pip_range = '">=10.1.0 <10.2.0"'
+                      dip_range = '">=11.0.0"'
+
+                  if 'better_player' in content:
+                      if nip_uses_win32_5:
+                          nip_uses_win32_5 = False
+                          win32_range     = '">=6.0.0 <6.4.0"'
+                          win32_reg_range = '">=3.0.0 <4.0.0"'
+                          print("Tier upgraded")
+                      pip_range = '">=10.1.0 <10.2.0"'
+                      dip_range = '">=11.0.0"'
+
+                  wl_m = re.search(r'wakelock_plus\s*:\s*[\^~\'">=<\s]*(\d+)\.(\d+)', content, re.M)
+                  wl_needs_win32_6 = wl_m and (int(wl_m.group(1)) > 1 or (int(wl_m.group(1)) == 1 and int(wl_m.group(2)) >= 6))
+                  wakelock_override = None
+                  if wl_needs_win32_6:
+                      if nip_uses_win32_5:
+                          wakelock_override = '">=1.3.0 <1.6.0"'
+                          print("Compat tier A fallback")
+                      else:
+                          nip_uses_win32_5 = False
+                          win32_range = '">=6.0.0 <6.4.0"'; win32_reg_range = '">=3.0.0 <4.0.0"'
+                          pip_range = '">=10.1.0 <10.2.0"'; dip_range = '">=11.0.0"'
+                          print("Tier B selected")
+
+                  nip_override = '">=4.0.0 <8.0.0"' if nip_uses_win32_5 else '">=7.0.0 <8.0.0"'
+                  all_overrides = {
                       'permission_handler_android': '"<13.0.0"',
-                      'win32': '"<7.0.0"',
-                      'win32_registry': '">=3.0.0 <4.0.0"',
-                      'file_picker': '8.1.7',
-                      'dartssh2': '">=2.9.0"',
-                      'dynamic_color': '"<1.9.0"',
-                      'flutter_web_auth_2': '">=4.0.0"',
-                      'record_linux': '"^1.3.1"',
+                      'win32':               win32_range,
+                      'win32_registry':      win32_reg_range,
+                      'device_info_plus':    dip_range,
+                      'package_info_plus':   pip_range,
+                      'network_info_plus':   nip_override,
+                      **({'wakelock_plus': wakelock_override} if wakelock_override else {}),
+                      'file_picker':         '">=8.3.3"',
+                      'dartssh2':            '">=2.9.0"',
+                      'dynamic_color':       '"<1.9.0"',
+                      'flutter_web_auth_2':  '">=4.0.0"',
+                      'record_linux':        '"^1.3.1"',
+                      'google_fonts':        '">=5.0.0 <6.3.3"',
+                      'fl_chart':            '">=1.0.0 <1.1.1"',
+                      'chewie':              '">=1.7.0"',
+                      'record_web':          '">=1.1.2"',
+                      'web':                 '">=1.0.0"',
+                      'http':                '">=1.0.0"',
+                      'mime':                '">=2.0.0"',
                   }
               else:
-                  overrides_to_add = {
+                  all_overrides = {
                       'permission_handler_android': '"<13.0.0"',
-                      'win32': '">=5.5.0 <6.0.0"',
-                      'win32_registry': '">=1.1.5 <2.2.0"',
-                      'file_picker': '8.1.7',
-                      'dartssh2': '">=2.9.0"',
-                      'open_file': '"<4.0.0"',
-                      'dynamic_color': '"<1.9.0"',
+                      'win32':              '">=5.5.0 <6.0.0"',
+                      'win32_registry':     '">=1.1.5 <2.0.0"',
+                      'file_picker':        '8.1.7',
+                      'dartssh2':           '">=2.9.0"',
+                      'open_file':          '"<4.0.0"',
+                      'dynamic_color':      '"<1.9.0"',
                       'flutter_web_auth_2': '">=4.0.0"',
-                      'record_linux': '"^1.3.1"',
+                      'record_linux':       '"^1.3.1"',
+                      'google_fonts':       '">=5.0.0 <6.3.3"',
+                      'fl_chart':           '">=1.0.0 <1.1.1"',
+                      'network_info_plus':  '">=4.0.0 <8.0.0"',
+                      'chewie':             '">=1.7.0"',
+                      'record_web':         '">=1.1.2"',
+                      'web':                '">=1.0.0"',
+                      'http':               '">=1.0.0"',
+                      'mime':               '">=2.0.0"',
                   }
+
+              overrides_to_add = {pkg: ver for pkg, ver in all_overrides.items() if is_used(pkg)}
+
+              if 'package_info_plus' in overrides_to_add:
+                  pip_val = overrides_to_add['package_info_plus']
+                  if '">=10' in pip_val or pip_val.startswith('"10'):
+                      overrides_to_add['http'] = '"^1.6.0"'
+                      overrides_to_add['web']  = '"^1.1.1"'
+                      print("Applying web/http pairing")
+
+              if 'better_player' in content:
+                  overrides_to_add['xml'] = '"^7.0.1"'
+                  overrides_to_add['share_plus'] = '">=13.0.0"'
+                  print("Applying legacy git dep override")
+
+              if not overrides_to_add:
+                  print("No overrides applied")
+                  return
+              print(f"Applied {len(overrides_to_add)} overrides")
+
               if 'dependency_overrides:' not in content:
                   entries = ''.join(f'  {k}: {v}\n' for k, v in overrides_to_add.items())
                   content = content.rstrip() + '\n\ndependency_overrides:\n' + entries
@@ -460,9 +596,7 @@ jobs:
                           content = re.sub(
                               rf'(^\s*{re.escape(pkg)}\s*:\s*).*$',
                               lambda m, v=ver: m.group(1) + v,
-                              content,
-                              count=1,
-                              flags=re.M
+                              content, count=1, flags=re.M
                           )
                       else:
                           content = re.sub(
@@ -472,7 +606,7 @@ jobs:
                           )
               with open(pubspec_path, 'w') as f:
                   f.write(content)
-              print(f"Pinned overrides ({flutter_ver}): {list(overrides_to_add.keys())}")
+              print("pubspec updated")
 
           def patch_launcher_icons():
               pubspec_path = "pubspec.yaml"
@@ -482,15 +616,14 @@ jobs:
                   content = f.read()
               new_content = re.sub(
                   r'(flutter_launcher_icons\s*:\s*)["\^]*0\.13\.[0-9]+["]*',
-                  r'\g<1>"^0.14.0"',
-                  content
+                  r'\g<1>"^0.14.0"', content
               )
               if new_content != content:
                   with open(pubspec_path, 'w') as f:
                       f.write(new_content)
-                  print("Patched flutter_launcher_icons to ^0.14.0")
+                  print("Patched flutter_launcher_icons")
               else:
-                  print("flutter_launcher_icons tidak perlu patch atau tidak ditemukan")
+                  print("flutter_launcher_icons unchanged")
 
           def patch_settings(settings_file, agp_ver, kotlin_ver):
               if not os.path.exists(settings_file):
@@ -499,17 +632,15 @@ jobs:
                   content = f.read()
               content = re.sub(
                   r'(id\("com\.android\.application"\)\s+version\s+")[^"]+(")',
-                  lambda m: m.group(1) + agp_ver + m.group(2),
-                  content
+                  lambda m: m.group(1) + agp_ver + m.group(2), content
               )
               content = re.sub(
                   r'(id\("org\.jetbrains\.kotlin\.android"\)\s+version\s+")[^"]+(")',
-                  lambda m: m.group(1) + kotlin_ver + m.group(2),
-                  content
+                  lambda m: m.group(1) + kotlin_ver + m.group(2), content
               )
               with open(settings_file, 'w') as f:
                   f.write(content)
-              print(f"Patched settings.gradle.kts: AGP -> {agp_ver}, Kotlin -> {kotlin_ver}")
+              print(f"Patched settings: AGP={agp_ver}, Kotlin={kotlin_ver}")
 
           def patch_agp_only(settings_file, agp_ver):
               if not os.path.exists(settings_file):
@@ -518,12 +649,11 @@ jobs:
                   content = f.read()
               content = re.sub(
                   r'(id\("com\.android\.application"\)\s+version\s+")[^"]+(")',
-                  lambda m: m.group(1) + agp_ver + m.group(2),
-                  content
+                  lambda m: m.group(1) + agp_ver + m.group(2), content
               )
               with open(settings_file, 'w') as f:
                   f.write(content)
-              print(f"Patched settings.gradle.kts: AGP -> {agp_ver} (Kotlin dibiarkan pakai built-in Flutter)")
+              print(f"Patched settings: AGP={agp_ver}")
 
           def patch_compile_sdk(gradle_file, new_sdk):
               if not os.path.exists(gradle_file):
@@ -540,9 +670,9 @@ jobs:
                                  lambda x: x.group(1) + new_sdk, p)
                       with open(gradle_file, 'w') as f:
                           f.write(p)
-                      print(f"Patched {gradle_file}: compileSdk/targetSdk {old} -> {new_sdk}")
+                      print(f"Patched SDK {old} -> {new_sdk}")
                   else:
-                      print(f"compileSdk {old} sudah >= {new_sdk}, skip")
+                      print(f"compileSdk {old} already >= {new_sdk}, skip")
 
           def patch_minsdk(req):
               for path in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
@@ -555,16 +685,15 @@ jobs:
                   if nc != content:
                       with open(path, 'w') as f:
                           f.write(nc)
-                      print(f"Patched: minSdk -> {req}")
+                      print(f"Patched minSdk -> {req}")
                   break
 
           def downgrade_packages(target_sdk, max_avail, pub_cache, project):
               target_sdk = int(target_sdk)
               max_avail = int(max_avail)
-
               hosted = os.path.join(pub_cache, 'hosted', 'pub.dev')
               if not os.path.isdir(hosted):
-                  print("pub-cache tidak ditemukan, skip")
+                  print("pub-cache not found, skip")
                   return
 
               def ver_tuple(v):
@@ -588,10 +717,10 @@ jobs:
                       break
 
               if not bad_pkgs:
-                  print(f"Tidak ada package di pub-cache yang butuh SDK >= {target_sdk}")
+                  print(f"No packages require SDK >= {target_sdk}")
                   return
 
-              print(f"Packages butuh SDK >= {target_sdk}: {bad_pkgs}")
+              print(f"Packages requiring higher SDK: {bad_pkgs}")
 
               parent_data = {}
               for d in os.listdir(hosted):
@@ -608,7 +737,6 @@ jobs:
                   )
                   ver_m = re.search(r'^version:\s*([^\s]+)', content, re.M)
                   ver = ver_m.group(1).strip() if ver_m else '0.0.0'
-
                   if pkg_name not in parent_data:
                       parent_data[pkg_name] = {'bad': [], 'safe': []}
                   if depends_on_bad:
@@ -640,17 +768,13 @@ jobs:
                           overrides[pkg] = f'"<{lowest_bad}"'
 
               if not overrides:
-                  print("Tidak ada override yang bisa diterapkan")
+                  print("No overrides applicable")
                   return
-
-              print(f"Dependency overrides: {overrides}")
 
               if not os.path.exists(pubspec_path):
                   return
-
               with open(pubspec_path) as f:
                   uc = f.read()
-
               new_entries = ''.join(f'  {pkg}: {ver}\n' for pkg, ver in overrides.items())
               if 'dependency_overrides:' not in uc:
                   uc = uc.rstrip() + '\n\ndependency_overrides:\n' + new_entries
@@ -659,17 +783,17 @@ jobs:
                       if not re.search(rf'^\s+{re.escape(pkg)}\s*:', uc, re.M):
                           uc = re.sub(r'(dependency_overrides:\s*\n)',
                                       lambda m, p=pkg, v=ver: m.group(1) + f'  {p}: {v}\n', uc)
-
               with open(pubspec_path, 'w') as f:
                   f.write(uc)
-
-              print(f"pubspec.yaml diupdate dengan {len(overrides)} dependency_overrides")
+              print("pubspec updated with overrides")
 
           if __name__ == "__main__":
               cmd = sys.argv[1]
               args = sys.argv[2:]
               if cmd == "pin_fa":
                   pin_fa(*args)
+              elif cmd == "pin_pkg":
+                  pin_pkg(*args)
               elif cmd == "pin_overrides":
                   pin_overrides(*args)
               elif cmd == "patch_launcher_icons":
@@ -686,25 +810,16 @@ jobs:
                   downgrade_packages(*args)
 
           HELPEREOF
-          echo "pyhelper.py ditulis"
+          echo "pyhelper.py written"
 
-      - name: Build with Flutter Version Pool Retry
-        id: build_retry
-        timeout-minutes: 85
+
+      - name: Write Bash Function Helpers
+        working-directory: ${{ env.PROJECT_ROOT }}
         run: |
+          cat > build_funcs.sh << 'FUNCSEOF'
+          #!/usr/bin/env bash
+          # build_funcs.sh — bash helpers for build loop
           set +e
-
-          PROJECT_ROOT="${{ env.PROJECT_ROOT }}"
-          CANDIDATES="${{ env.FLUTTER_CANDIDATES }}"
-          ATTEMPT=0
-          SUCCESS=false
-          FLUTTER_VERSION_USED=""
-          FA_VERSION_USED=""
-          MAX_SDK_CEILING=37
-          APPLY_PH_OVERRIDE=false
-          ANDROID_SDK_DIR="$ANDROID_HOME"
-
-          export PATH="$PATH:$HOME/.pub-cache/bin"
 
           refresh_local_properties() {
             GRADLE_KTS_RT="android/app/build.gradle.kts"
@@ -717,32 +832,32 @@ jobs:
               sed -i -E 's/^([[:space:]]*)applicationId[[:space:]]+"([^"]+)"$/\1applicationId = "\2"/' "$GRADLE_KTS_RT"
             fi
             find . -name "gradle-wrapper.properties" | while read -r gwf; do
-              sed -i -E 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-all.zip#' "$gwf"
+              sed -i -E 's#distributionUrl=.*#distributionUrl=https\://services.gradle.org/distributions/gradle-8.13-all.zip#' "$gwf"
             done
+            if ! find . -name "gradle-wrapper.properties" -print -quit 2>/dev/null | grep -q .; then
+              echo "gradle-wrapper.properties not found — creating for Gradle 8.13"
+              mkdir -p android/gradle/wrapper
+              printf 'distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-all.zip\nnetworkTimeout=10000\nvalidateDistributionUrl=true\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n'                 > android/gradle/wrapper/gradle-wrapper.properties
+            fi
             echo "sdk.dir=$ANDROID_SDK_DIR" > android/local.properties
+            if [ -f android/gradle.properties ]; then
+              grep -q "org.gradle.jvmargs" android/gradle.properties ||                 echo "" >> android/gradle.properties &&                 echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m -XX:+HeapDumpOnOutOfMemoryError" >> android/gradle.properties
+              grep -q "android.useAndroidX" android/gradle.properties ||                 echo "android.useAndroidX=true" >> android/gradle.properties
+              grep -q "android.enableJetifier" android/gradle.properties ||                 echo "android.enableJetifier=false" >> android/gradle.properties
+            else
+              printf "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m -XX:+HeapDumpOnOutOfMemoryError\nandroid.useAndroidX=true\nandroid.enableJetifier=false\n"                 > android/gradle.properties
+            fi
             FLUTTER_ROOT=$(fvm flutter --version --machine 2>/dev/null \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('flutterRoot',''))" \
               2>/dev/null || echo "")
-            if [ -z "$FLUTTER_ROOT" ]; then
-              FLUTTER_ROOT=$(fvm flutter --version 2>/dev/null | grep -oE "Flutter root: .*" | sed 's/Flutter root: //' || echo "")
-            fi
-            if [ -z "$FLUTTER_ROOT" ]; then
-              FVM_FLUTTER_BIN=$(which fvm 2>/dev/null && fvm flutter --no-version-check which 2>/dev/null || echo "")
-              if [ -n "$FVM_FLUTTER_BIN" ]; then
-                FLUTTER_ROOT=$(dirname $(dirname "$FVM_FLUTTER_BIN"))
-              fi
-            fi
-            if [ -n "$FLUTTER_ROOT" ] && [ -d "$FLUTTER_ROOT/bin" ]; then
+            if [ -n "$FLUTTER_ROOT" ]; then
               echo "flutter.sdk=$FLUTTER_ROOT" >> android/local.properties
             fi
-            sed -i '/android.useAndroidX/d' android/gradle.properties 2>/dev/null || true
-            sed -i '/android.enableJetifier/d' android/gradle.properties 2>/dev/null || true
-            echo "android.useAndroidX=true" >> android/gradle.properties
-            echo "android.enableJetifier=true" >> android/gradle.properties
             echo "=== local.properties ==="
             cat android/local.properties
-            echo "=== android-37 check ==="
-            ls "$ANDROID_SDK_DIR/platforms/android-37/" | head -5 || echo "android-37 TIDAK ADA di $ANDROID_SDK_DIR"
+            echo "=== SDK platform check ==="
+            ls "$ANDROID_SDK_DIR/platforms/android-37/" | head -5 \
+              || echo "android-37 not found in $ANDROID_SDK_DIR"
           }
 
           pin_fa_version() {
@@ -762,21 +877,11 @@ jobs:
             local FLUTTER_VER="$1"
             local SETTINGS_FILE="android/settings.gradle.kts"
             [ -f "$SETTINGS_FILE" ] || return 0
-
-            if [ "$FLUTTER_VER" = "3.47.0" ]; then
-              TARGET_AGP="8.9.1"
-              TARGET_KOTLIN="2.2.20"
-              python3 pyhelper.py patch_settings "$SETTINGS_FILE" "$TARGET_AGP" "$TARGET_KOTLIN"
+            if [ "$FLUTTER_VER" = "3.47.0" ] || [ "$FLUTTER_VER" = "3.47.6" ]; then
+              python3 pyhelper.py patch_settings "$SETTINGS_FILE" "8.9.1" "2.2.20"
               return 0
-            elif [ "$FLUTTER_VER" = "3.38.0" ] || [ "$FLUTTER_VER" = "3.35.0" ]; then
-              TARGET_AGP="8.9.1"
-              TARGET_KOTLIN="2.0.21"
-            else
-              TARGET_AGP="8.9.1"
-              TARGET_KOTLIN="2.0.21"
             fi
-
-            python3 pyhelper.py patch_settings "$SETTINGS_FILE" "$TARGET_AGP" "$TARGET_KOTLIN"
+            python3 pyhelper.py patch_settings "$SETTINGS_FILE" "8.9.1" "2.0.21"
           }
 
           patch_compile_sdk() {
@@ -786,6 +891,51 @@ jobs:
               python3 pyhelper.py patch_compile_sdk "$path" "$NEW_SDK"
               break
             done
+          }
+
+          handle_pkg_conflicts() {
+            local PL="$1"
+            MIME_C=$(grep -cE "share_plus.*mime|mime.*share_plus" "$PL" 2>/dev/null || true)
+            if [ "${MIME_C:-0}" -gt 0 ]; then
+              echo "mime conflict — pinning >=2.0.0..."
+              python3 pyhelper.py pin_pkg "mime" '">=2.0.0"'
+              fvm flutter pub get 2>&1 | tee "$PL"; [ ${PIPESTATUS[0]} -ne 0 ] && return 1
+            fi
+            return 0
+          }
+
+          handle_exact_ver_conflict() {
+            local PL="$1"
+            EV_L=$(grep -oE "depends on (chewie|exif|better_player) [0-9.]+ which doesn.t match" "$PL" 2>/dev/null | head -1 || true)
+            [ -z "$EV_L" ] && return 0
+            EV_P=$(echo "$EV_L" | awk '{print $3}')
+            case "$EV_P" in
+              chewie) EV_R='">=1.7.0"' ;; exif) EV_R='">=3.0.0"' ;; *) EV_R='">=0.0.1"' ;;
+            esac
+            echo "$EV_P exact version unavailable — pinning to $EV_R..."
+            python3 pyhelper.py pin_pkg "$EV_P" "$EV_R"
+            fvm flutter pub get 2>&1 | tee "$PL"; [ ${PIPESTATUS[0]} -ne 0 ] && return 1
+            echo "pub get OK after $EV_P fix"; return 0
+          }
+
+          handle_web_http_conflict() {
+            local PUB_LOG="$1"
+            WEB_C=$(grep -cE "record_web.*web.*0\.5|web.*0\.5.*record_web|record_web.*incompatible.*share_plus" "$PUB_LOG" 2>/dev/null || true)
+            if [ "${WEB_C:-0}" -gt 0 ]; then
+              echo "record_web/web conflict — override..."
+              python3 pyhelper.py pin_pkg "record_web" '">=1.1.2"'
+              python3 pyhelper.py pin_pkg "web" '">=1.0.0"'
+              fvm flutter pub get 2>&1 | tee "$PUB_LOG"; [ ${PIPESTATUS[0]} -ne 0 ] && return 1
+              echo "pub get OK after record_web/web fix"
+            fi
+            HTTP_C=$(grep -cE "google_fonts.*http.*0\.13|http.*0\.13.*incompatible" "$PUB_LOG" 2>/dev/null || true)
+            if [ "${HTTP_C:-0}" -gt 0 ]; then
+              echo "http ^0.13 conflict — override >=1.0.0..."
+              python3 pyhelper.py pin_pkg "http" '">=1.0.0"'
+              fvm flutter pub get 2>&1 | tee "$PUB_LOG"; [ ${PIPESTATUS[0]} -ne 0 ] && return 1
+              echo "pub get OK after http fix"
+            fi
+            return 0
           }
 
           fix_sdk() {
@@ -804,40 +954,65 @@ jobs:
 
             [ "$TARGET" -le 0 ] && return 1
 
-            echo "SDK fix: dibutuhkan platforms;android-$TARGET"
+            echo "SDK fix: required platforms;android-$TARGET"
 
             if [ -d "$ANDROID_SDK_DIR/platforms/android-$TARGET" ]; then
-              echo "SDK $TARGET sudah ada di $ANDROID_SDK_DIR, hanya patch compileSdk"
               sed -i -E "s/path=\"platforms;android-$TARGET[^\"]*\"/path=\"platforms;android-$TARGET\"/g" \
                 "$ANDROID_SDK_DIR/platforms/android-$TARGET/package.xml" 2>/dev/null || true
               patch_compile_sdk "$TARGET"
               return 0
             fi
 
-            if [ "$TARGET" -gt "$MAX_SDK_CEILING" ] && [ "$FLUTTER_VER" != "3.47.0" ]; then
-              echo "SDK $TARGET melebihi batas aman ($MAX_SDK_CEILING), skip install dan downgrade packages..."
+            if [ "$TARGET" -gt "$MAX_SDK_CEILING" ] && \
+               [ "$FLUTTER_VER" != "3.47.0" ] && [ "$FLUTTER_VER" != "3.47.6" ]; then
+              echo "SDK $TARGET exceeds ceiling, downgrade packages..."
             else
               echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
                 "platforms;android-$TARGET" --sdk_root=$ANDROID_SDK_DIR 2>&1 | tail -5 || true
-
               if [ -d "$ANDROID_SDK_DIR/platforms/android-$TARGET" ]; then
-                echo "SDK $TARGET berhasil ter-install"
                 patch_compile_sdk "$TARGET"
                 return 0
               fi
-
-              echo "SDK $TARGET tidak tersedia via sdkmanager, downgrade packages..."
+              echo "SDK $TARGET unavailable, downgrade packages..."
             fi
 
             MAX_AVAIL=$(ls "$ANDROID_SDK_DIR/platforms/" 2>/dev/null \
               | grep -oE 'android-[0-9]+$' | grep -oE '[0-9]+' | sort -n | tail -1 || echo "36")
-            echo "Max SDK tersedia: $MAX_AVAIL"
-
-            python3 pyhelper.py downgrade_packages "$TARGET" "$MAX_AVAIL" "${PUB_CACHE:-$HOME/.pub-cache}" "$(pwd)"
-
+            python3 pyhelper.py downgrade_packages "$TARGET" "$MAX_AVAIL" \
+              "${PUB_CACHE:-$HOME/.pub-cache}" "$(pwd)"
             fvm flutter pub get || true
             return 0
           }
+          FUNCSEOF
+          chmod +x build_funcs.sh
+          echo "build_funcs.sh written at: $(pwd)/build_funcs.sh ($(wc -c < build_funcs.sh) bytes)"
+
+      - name: Build with Flutter Version Pool Retry
+        id: build_retry
+        timeout-minutes: 85
+        run: |
+          set +e
+
+          PROJECT_ROOT="${{ env.PROJECT_ROOT }}"
+          CANDIDATES="${{ env.FLUTTER_CANDIDATES }}"
+          FVM_CACHE_DIR="${{ env.FVM_CACHE_DIR }}"
+          ATTEMPT=0
+          SUCCESS=false
+          FLUTTER_VERSION_USED=""
+          FA_VERSION_USED=""
+          MAX_SDK_CEILING=37
+          APPLY_PH_OVERRIDE=false
+          ANDROID_SDK_DIR="$ANDROID_HOME"
+
+          export PATH="$PATH:$HOME/.pub-cache/bin"
+
+
+          if [ ! -f "$PROJECT_ROOT/build_funcs.sh" ]; then
+            echo "build_funcs.sh not found in $PROJECT_ROOT"
+            echo "Ensure 'Write Bash Function Helpers' step succeeded before this step"
+            exit 1
+          fi
+          source "$PROJECT_ROOT/build_funcs.sh"
 
           for FLUTTER_VER in $CANDIDATES; do
             ATTEMPT=$((ATTEMPT + 1))
@@ -856,12 +1031,23 @@ jobs:
             cp pubspec.yaml.orig_backup pubspec.yaml
             rm -f pubspec.lock
 
-            fvm install $FLUTTER_VER 2>&1 | tail -5
+            if [ ! -d "$FVM_CACHE_DIR/$FLUTTER_VER" ]; then
+              echo "Flutter $FLUTTER_VER not in cache, skip..."
+              continue
+            else
+              echo "Flutter $FLUTTER_VER available from restore"
+            fi
+
             fvm use $FLUTTER_VER --force 2>&1 | tail -3
             fvm flutter --version
 
             fix_agp_kotlin "$FLUTTER_VER"
             patch_launcher_icons
+
+            echo "Pre-resolve: flutter pub get without override (generate lock)..."
+            fvm flutter pub get 2>&1 | tail -10 \
+              || echo "Pre-resolve failed, selective override based on pubspec.yaml only"
+
             pin_safe_overrides
             APPLY_PH_OVERRIDE=true
             refresh_local_properties
@@ -872,15 +1058,13 @@ jobs:
             fi
 
             FA_VERSIONS_TO_TRY="10.9.1 10.9.0 10.8.0 10.7.0"
+            FA_TOTAL=$(echo $FA_VERSIONS_TO_TRY | wc -w)
+            ICONDATA_FA_COUNT=0
 
             for FA_VER in $FA_VERSIONS_TO_TRY; do
               echo ""
-              if [ "$FA_VER" = "ORIGINAL" ]; then
-                echo "-- Flutter $FLUTTER_VER + font_awesome_flutter (versi asli project) --"
-              else
-                echo "-- Flutter $FLUTTER_VER + font_awesome_flutter $FA_VER --"
-                pin_fa_version "$FA_VER"
-              fi
+              echo "-- Flutter $FLUTTER_VER + font_awesome_flutter $FA_VER --"
+              pin_fa_version "$FA_VER"
 
               if [ "$APPLY_PH_OVERRIDE" = true ]; then
                 pin_safe_overrides
@@ -889,9 +1073,78 @@ jobs:
               refresh_local_properties
 
               PUB_LOG=$(mktemp)
-              if ! fvm flutter pub get 2>&1 | tee "$PUB_LOG"; then
-                echo "flutter pub get gagal, coba versi berikutnya..."
-                continue
+              fvm flutter pub get 2>&1 | tee "$PUB_LOG"
+              PUB_EXIT=${PIPESTATUS[0]}
+              if [ $PUB_EXIT -ne 0 ]; then
+                SHARE_SDK_ERR=$(grep -cE "share_plus.*requires SDK version" "$PUB_LOG" 2>/dev/null || true)
+                if [ "${SHARE_SDK_ERR:-0}" -gt 0 ]; then
+                  echo "share_plus SDK constraint — trying downgrade to ^12.0.2..."
+                  python3 pyhelper.py pin_pkg "share_plus" '"^12.0.2"'
+                  pin_safe_overrides
+                  fvm flutter pub get 2>&1 | tee "$PUB_LOG"
+                  PUB_EXIT=${PIPESTATUS[0]}
+                  if [ $PUB_EXIT -ne 0 ]; then
+                    echo "pub get still failing after share_plus downgrade, skip..."
+                    continue
+                  fi
+                  echo "pub get OK after share_plus downgrade"
+                else
+                  XML_CONFLICT=$(grep -c "is incompatible with.*xml\|xml.*incompatible with" "$PUB_LOG" 2>/dev/null || true)
+                  if [ "${XML_CONFLICT:-0}" -gt 0 ]; then
+                    echo "Fatal: xml version conflict"
+                    echo "Check dependency_overrides xml. One package needs update."
+                    SUCCESS=fatal_dep
+                    break 2
+                  fi
+
+                  if [ "$PUB_EXIT" -eq 69 ]; then
+                    echo "pub get exit 69 (network error) — retry in 5s..."
+                    sleep 5
+                    fvm flutter pub get 2>&1 | tee "$PUB_LOG"
+                    PUB_EXIT=${PIPESTATUS[0]}
+                    [ $PUB_EXIT -ne 0 ] && { echo "pub get still failing after retry, skip..."; continue; }
+                    echo "pub get OK after retry"
+                  fi
+
+                  if [ "$PUB_EXIT" -eq 65 ]; then
+                    echo "pub get exit 65 (ToolExit) — likely SDK constraint conflict"
+                    echo "Details from pub log:"
+                    grep -E "Because|depends on|version solving|sdk|flutter" "$PUB_LOG" | head -8 ||                       tail -10 "$PUB_LOG"
+                    continue
+                  fi
+
+                  handle_pkg_conflicts "$PUB_LOG" || continue
+
+                  handle_web_http_conflict "$PUB_LOG" || continue
+
+                  handle_exact_ver_conflict "$PUB_LOG" || continue
+
+                                    WIN32_DIP_CONFLICT=$(grep -cE                     "device_info_plus.*incompatible|incompatible.*device_info_plus|package_info_plus.*incompatible.*device_info_plus|network_info_plus.*incompatible|incompatible.*network_info_plus|wakelock_plus.*incompatible|version solving failed"                     "$PUB_LOG" 2>/dev/null || true)
+                  if [ "${WIN32_DIP_CONFLICT:-0}" -gt 0 ]; then
+                    NIP_PIP_C=$(grep -cE "network_info_plus.*package_info_plus|package_info_plus.*network_info_plus" "$PUB_LOG" 2>/dev/null || true)
+                    if [ "${NIP_PIP_C:-0}" -gt 0 ]; then
+                      echo "nip+pip conflict — setting tier A..."
+                      python3 pyhelper.py pin_pkg "package_info_plus" '">=9.0.0 <10.0.0"'
+                      python3 pyhelper.py pin_pkg "network_info_plus" '">=4.0.0 <8.0.0"'
+                    else
+                      echo "win32/dip conflict — setting dip >=11.x..."
+                      python3 pyhelper.py pin_pkg "device_info_plus" '">=11.0.0"'
+                    fi
+                    refresh_local_properties
+                    fvm flutter pub get 2>&1 | tee "$PUB_LOG"
+                    PUB_EXIT=${PIPESTATUS[0]}
+                    if [ $PUB_EXIT -eq 0 ]; then
+                      echo "pub get OK after win32 fix"
+                    else
+                      echo "pub get still failing, skip..."
+                      tail -5 "$PUB_LOG"; continue
+                    fi
+                  else
+                    echo "flutter pub get failed (exit $PUB_EXIT), details:"
+                    grep -E "Because|incompatible|version solving" "$PUB_LOG" | head -5 || true
+                    continue
+                  fi
+                fi
               fi
 
               refresh_local_properties
@@ -902,10 +1155,31 @@ jobs:
               BUILD_EXIT=${PIPESTATUS[0]}
 
               if [ $BUILD_EXIT -eq 0 ]; then
-                echo "✅ BUILD BERHASIL dengan Flutter $FLUTTER_VER + font_awesome_flutter $FA_VER"
+                echo "BUILD SUCCEEDED with Flutter $FLUTTER_VER + font_awesome_flutter $FA_VER"
                 SUCCESS=true
                 FLUTTER_VERSION_USED="$FLUTTER_VER"
                 FA_VERSION_USED="$FA_VER"
+                break
+              fi
+
+              DART_SRC_SYNTAX=$(grep -cE \
+                "^lib/.+\.dart:[0-9]+:[0-9]+: Error: (Variables must be declared|Expected [^a-z]|Unexpected (token|character)|Expected a declaration|Couldn't find constructor)" \
+                "$BUILD_LOG" 2>/dev/null || true)
+              if [ "${DART_SRC_SYNTAX:-0}" -gt 0 ]; then
+                echo ""
+                echo "Fatal: Dart source syntax error in project"
+                grep -E "^lib/.+\.dart:[0-9]+:[0-9]+: Error:" "$BUILD_LOG" | head -10
+                echo ""
+                echo "Check import statements / syntax in the Dart files above"
+                SUCCESS=fatal_src
+                break
+              fi
+
+              ICONDATA_ERR=$(grep -cE "IconData.*can't be extended|can't be extended.*because it's a final class" \
+                "$BUILD_LOG" 2>/dev/null || true)
+              if [ "${ICONDATA_ERR:-0}" -gt 0 ]; then
+                echo "Flutter $FLUTTER_VER: IconData final class conflict"
+                echo "   Skipping Flutter $FLUTTER_VER, trying older Flutter version..."
                 break
               fi
 
@@ -913,7 +1187,7 @@ jobs:
                 PH_SDK_ERR=$(grep -cE "permission_handler_android requires Android SDK|permission_handler_android:compileRelease.*Platform SDK" \
                   "$BUILD_LOG" || true)
                 if [ "${PH_SDK_ERR:-0}" -gt 0 ]; then
-                  echo "permission_handler_android minta SDK yang gak ada di runner, apply override..."
+                  echo "permission_handler_android requires SDK — applying override..."
                   APPLY_PH_OVERRIDE=true
                   pin_safe_overrides
                   refresh_local_properties
@@ -922,12 +1196,9 @@ jobs:
                   fvm flutter build apk --release --no-tree-shake-icons \
                     --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                   BUILD_EXIT=${PIPESTATUS[0]}
-
                   if [ $BUILD_EXIT -eq 0 ]; then
-                    echo "✅ BUILD BERHASIL setelah override permission_handler_android"
-                    SUCCESS=true
-                    FLUTTER_VERSION_USED="$FLUTTER_VER"
-                    FA_VERSION_USED="$FA_VER"
+                    echo "BUILD SUCCEEDED after permission_handler_android override"
+                    SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                     break
                   fi
                 fi
@@ -942,12 +1213,9 @@ jobs:
                 fvm flutter build apk --release --no-tree-shake-icons \
                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                 BUILD_EXIT=${PIPESTATUS[0]}
-
                 if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ BUILD BERHASIL setelah minSdk patch"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="$FLUTTER_VER"
-                  FA_VERSION_USED="$FA_VER"
+                  echo "BUILD SUCCEEDED after minSdk patch"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                   break
                 fi
               fi
@@ -955,38 +1223,49 @@ jobs:
               HAS_SDK_ERR=$(grep -cE "Failed to find Platform SDK|compiles against Android SDK [0-9]+" \
                 "$BUILD_LOG" || true)
               if [ "${HAS_SDK_ERR:-0}" -gt 0 ]; then
-                echo "Detected SDK error, attempting auto-fix..."
+                echo "Detected SDK error, auto-fix..."
                 fix_sdk "$BUILD_LOG"
                 refresh_local_properties
                 fvm flutter build apk --release --no-tree-shake-icons \
                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                 BUILD_EXIT=${PIPESTATUS[0]}
-
                 if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ BUILD BERHASIL setelah SDK fix"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="$FLUTTER_VER"
-                  FA_VERSION_USED="$FA_VER"
+                  echo "BUILD SUCCEEDED after SDK fix"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                   break
+                fi
+              fi
+
+              NIP_API_ERR=$(grep -cE                 "network_info_plus.*(AF_INET6|AF_INET|inet_ntop|isError|Too few positional)"                 "$BUILD_LOG" 2>/dev/null || true)
+              if [ "${NIP_API_ERR:-0}" -gt 0 ]; then
+                echo "network_info_plus API mismatch — downgrade to <8.0.0..."
+                python3 pyhelper.py pin_pkg "network_info_plus" '">=4.0.0 <8.0.0"'
+                fvm flutter pub get 2>&1 | tee "$PUB_LOG"
+                PUB_EXIT=${PIPESTATUS[0]}
+                if [ $PUB_EXIT -eq 0 ]; then
+                  fvm flutter build apk --release --no-tree-shake-icons                     --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
+                  BUILD_EXIT=${PIPESTATUS[0]}
+                  if [ $BUILD_EXIT -eq 0 ]; then
+                    echo "BUILD SUCCEEDED after network_info_plus downgrade"
+                    SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
+                    break
+                  fi
                 fi
               fi
 
               INCOMPAT=$(grep -cE "can't be (extended|implemented|mixed in) outside of its library|Error: The (method|getter|setter|class|argument) .* (isn't defined|can't be)" \
                 "$BUILD_LOG" || true)
               if [ "${INCOMPAT:-0}" -gt 0 ]; then
-                echo "Incompatibility terdeteksi, flutter pub upgrade..."
+                echo "Incompatibility detected, flutter pub upgrade..."
                 fvm flutter pub upgrade
                 fix_sdk "$BUILD_LOG" || true
                 refresh_local_properties
                 fvm flutter build apk --release --no-tree-shake-icons \
                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                 BUILD_EXIT=${PIPESTATUS[0]}
-
                 if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ BUILD BERHASIL setelah pub upgrade"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="$FLUTTER_VER"
-                  FA_VERSION_USED="$FA_VER"
+                  echo "BUILD SUCCEEDED after pub upgrade"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                   break
                 fi
               fi
@@ -994,24 +1273,21 @@ jobs:
               HAS_SDK_ERR2=$(grep -cE "Failed to find Platform SDK|compiles against Android SDK [0-9]+" \
                 "$BUILD_LOG" || true)
               if [ "${HAS_SDK_ERR2:-0}" -gt 0 ]; then
-                echo "SDK error catch-all setelah upgrade..."
+                echo "SDK error catch-all..."
                 fix_sdk "$BUILD_LOG" || true
                 refresh_local_properties
                 fvm flutter build apk --release --no-tree-shake-icons \
                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                 BUILD_EXIT=${PIPESTATUS[0]}
-
                 if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ BUILD BERHASIL setelah SDK catch-all"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="$FLUTTER_VER"
-                  FA_VERSION_USED="$FA_VER"
+                  echo "BUILD SUCCEEDED after SDK catch-all"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                   break
                 fi
               fi
 
               if grep -q "OutOfMemoryError" "$BUILD_LOG" 2>/dev/null; then
-                echo "OOM terdeteksi, disable parallel build dan naikkan memory..."
+                echo "OOM detected, increasing memory..."
                 echo "org.gradle.parallel=false" >> android/gradle.properties
                 echo "org.gradle.workers.max=2" >> android/gradle.properties
                 echo "org.gradle.configureondemand=false" >> android/gradle.properties
@@ -1021,150 +1297,128 @@ jobs:
                 fvm flutter build apk --release --no-tree-shake-icons \
                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                 BUILD_EXIT=${PIPESTATUS[0]}
-
                 if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ BUILD BERHASIL setelah OOM fix"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="$FLUTTER_VER"
-                  FA_VERSION_USED="$FA_VER"
+                  echo "BUILD SUCCEEDED after OOM fix"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                   break
                 fi
               fi
 
-              KOTLIN_ERR=$(grep -cE "Unresolved reference.*compilerOptions|kotlin\s*\{.*Unresolved|compilerOptions.*Unresolved|kgpVersion|KgpUtils|incompatible version of Kotlin|metadata version" \
+              GRADLE9_ERR=$(grep -cE                 "InternalProblems.*removed in Gradle|relies on.*internal API.*removed in Gradle|agp_8x_incompatible"                 "$BUILD_LOG" 2>/dev/null || true)
+              if [ "${GRADLE9_ERR:-0}" -gt 0 ]; then
+                echo "AGP incompatible with Gradle 9.6+ — forcing wrapper to Gradle 8.13..."
+                find . -name "gradle-wrapper.properties" -exec                   sed -i -E 's#distributionUrl=.*#distributionUrl=https\://services.gradle.org/distributions/gradle-8.13-all.zip#' {} \;
+                if ! find . -name "gradle-wrapper.properties" -print -quit 2>/dev/null | grep -q .; then
+                  mkdir -p android/gradle/wrapper
+                  printf 'distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-all.zip\nnetworkTimeout=10000\nvalidateDistributionUrl=true\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n'                     > android/gradle/wrapper/gradle-wrapper.properties
+                fi
+                refresh_local_properties
+                fvm flutter build apk --release --no-tree-shake-icons                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
+                BUILD_EXIT=${PIPESTATUS[0]}
+                if [ $BUILD_EXIT -eq 0 ]; then
+                  echo "BUILD SUCCEEDED after Gradle 8.13 wrapper fix"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
+                  break
+                fi
+              fi
+
+              KOTLIN_ERR=$(grep -cE "Unresolved reference.*compilerOptions|kgpVersion|KgpUtils|incompatible version of Kotlin|metadata version" \
                 "$BUILD_LOG" 2>/dev/null || true)
               if [ "${KOTLIN_ERR:-0}" -gt 0 ]; then
-                echo "Kotlin incompatibility terdeteksi..."
+                echo "Kotlin incompatibility detected..."
                 DETECTED_KOTLIN=$(grep -oE "kotlin-stdlib-[0-9]+\.[0-9]+\.[0-9]+" "$BUILD_LOG" \
                   | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | sort -V | tail -1)
                 if [ -n "$DETECTED_KOTLIN" ]; then
-                  echo "Auto-detected Kotlin stdlib version: $DETECTED_KOTLIN"
                   python3 pyhelper.py patch_settings "android/settings.gradle.kts" "8.9.1" "$DETECTED_KOTLIN"
                 else
                   python3 pyhelper.py patch_settings "android/settings.gradle.kts" "8.9.1" "2.1.0"
                 fi
                 pin_safe_overrides
-
                 fvm flutter pub get 2>/dev/null || true
                 refresh_local_properties
                 fvm flutter build apk --release --no-tree-shake-icons \
                   --android-skip-build-dependency-validation 2>&1 | tee "$BUILD_LOG"
                 BUILD_EXIT=${PIPESTATUS[0]}
-
                 if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ BUILD BERHASIL setelah Kotlin fix"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="$FLUTTER_VER"
-                  FA_VERSION_USED="$FA_VER"
+                  echo "BUILD SUCCEEDED after Kotlin fix"
+                  SUCCESS=true; FLUTTER_VERSION_USED="$FLUTTER_VER"; FA_VERSION_USED="$FA_VER"
                   break
                 fi
               fi
 
-              echo "❌ BUILD GAGAL dengan Flutter $FLUTTER_VER + font_awesome_flutter $FA_VER"
-              echo "-- Ringkasan error compile Dart (lib/*.dart) --"
-              grep -E "^lib/.*Error:" "$BUILD_LOG" | head -15 || echo "(tidak ada error compile Dart spesifik)"
-              ERROR_MSG=$(tail -20 "$BUILD_LOG" | grep -E "Error:|FAILURE:" | head -1)
-              echo "Error: $ERROR_MSG"
+              echo "BUILD FAILED with Flutter $FLUTTER_VER + font_awesome_flutter $FA_VER"
+              grep -E "^lib/.*Error:" "$BUILD_LOG" | head -15 \
+                || echo "(no specific Dart compile errors)"
+              ERROR_MSG=$(tail -30 "$BUILD_LOG" | grep -E "Error:|FAILURE:|error:" | grep -v "^#" | head -3 || true)
+              if [ -z "$ERROR_MSG" ]; then
+                ERROR_MSG=$(tail -5 "$BUILD_LOG" | tr '\n' ' ')
+              fi
+              echo "Last error: $ERROR_MSG"
             done
+
+            if [ "$SUCCESS" = "fatal_src" ] || [ "$SUCCESS" = "fatal_dep" ]; then
+              echo "BUILD STOPPED — structural dependency conflict, not continuing to other Flutter versions"
+              break
+            fi
 
             if [ "$SUCCESS" = true ]; then
               break
             fi
 
-            echo "❌ BUILD GAGAL dengan Flutter $FLUTTER_VER (semua versi font_awesome_flutter dicoba)"
+            echo "Cleanup Flutter $FLUTTER_VER (save disk)..."
+            rm -rf "$FVM_CACHE_DIR/$FLUTTER_VER" "$PROJECT_ROOT/android/.gradle" ~/.gradle/caches/transforms-* 2>/dev/null
+            df -h / | tail -1
+
+            if [ "${ICONDATA_FA_COUNT:-0}" -ge "${FA_TOTAL:-4}" ]; then
+              echo "Flutter $FLUTTER_VER: all FA versions IconData conflict — skip, try older Flutter"
+              continue
+            fi
+
+            echo "BUILD FAILED with Flutter $FLUTTER_VER"
             echo "Trying next Flutter version..."
           done
 
-          if [ "$SUCCESS" = false ]; then
+          if [ "$SUCCESS" = "fatal_src" ]; then
             echo ""
-            echo "⚠️ Semua attempt dengan version pool gagal, mencoba github-style fallback build..."
-            echo "════════════════════════════════════════════"
-            echo "GitHub Fallback: Flutter 3.38.0 + clean build tanpa extra flags"
-            echo "════════════════════════════════════════════"
+            echo "BUILD FAILED due to Dart source syntax error in project"
+            echo "Fix: check Dart files above, ensure import statements are correct"
+            exit 1
+          fi
 
-            cd "$PROJECT_ROOT"
-            cp pubspec.yaml.orig_backup pubspec.yaml 2>/dev/null || true
-            rm -f pubspec.lock
-
-            fvm install 3.38.0 2>&1 | tail -3 || true
-            fvm use 3.38.0 --force 2>&1 | tail -2 || true
-
-            FLUTTER_VER="3.38.0"
-            fix_agp_kotlin "$FLUTTER_VER"
-            patch_launcher_icons
-            pin_safe_overrides
-
-            mkdir -p android
-            echo "org.gradle.daemon=false" > android/gradle.properties
-            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m" >> android/gradle.properties
-            echo "android.useAndroidX=true" >> android/gradle.properties
-            echo "android.enableJetifier=true" >> android/gradle.properties
-
-            echo "sdk.dir=$ANDROID_SDK_DIR" > android/local.properties
-            FLUTTER_ROOT_FB=$(fvm flutter --version --machine 2>/dev/null \
-              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('flutterRoot',''))" \
-              2>/dev/null || echo "")
-            if [ -n "$FLUTTER_ROOT_FB" ] && [ -d "$FLUTTER_ROOT_FB/bin" ]; then
-              echo "flutter.sdk=$FLUTTER_ROOT_FB" >> android/local.properties
-            fi
-
-            echo "=== GitHub Fallback local.properties ==="; cat android/local.properties
-            echo "=== GitHub Fallback gradle.properties ==="; cat android/gradle.properties
-
-            rm -rf build .dart_tool android/build android/app/build
-            fvm flutter clean 2>/dev/null || true
-
-            fvm flutter pub get 2>&1
-            PUB_EXIT=$?
-
-            if [ $PUB_EXIT -eq 0 ]; then
-              BUILD_LOG=$(mktemp)
-              fvm flutter build apk --release 2>&1 | tee "$BUILD_LOG"
-              BUILD_EXIT=${PIPESTATUS[0]}
-
-              if [ $BUILD_EXIT -eq 0 ]; then
-                echo "✅ GITHUB FALLBACK BUILD BERHASIL"
-                SUCCESS=true
-                FLUTTER_VERSION_USED="3.38.0"
-                FA_VERSION_USED="fallback"
-              else
-                echo "❌ GitHub fallback gagal, mencoba dengan --no-tree-shake-icons..."
-                fvm flutter build apk --release --no-tree-shake-icons 2>&1 | tee "$BUILD_LOG"
-                BUILD_EXIT=${PIPESTATUS[0]}
-                if [ $BUILD_EXIT -eq 0 ]; then
-                  echo "✅ GITHUB FALLBACK BUILD BERHASIL (dengan --no-tree-shake-icons)"
-                  SUCCESS=true
-                  FLUTTER_VERSION_USED="3.38.0"
-                  FA_VERSION_USED="fallback-notreeshake"
-                fi
-              fi
-            else
-              echo "❌ GitHub fallback pub get gagal"
-            fi
+          if [ "$SUCCESS" = "fatal_dep" ]; then
+            echo ""
+            echo "BUILD FAILED due to xml version conflict between dependencies"
+            echo "Fix: ensure xml dependency_overrides applied, or update package"
+            exit 1
           fi
 
           if [ "$SUCCESS" = false ]; then
             echo ""
-            echo "❌ SEMUA VERSI FLUTTER DI POOL SUDAH DICOBA - BUILD TETAP GAGAL"
-            echo "Versi yang dicoba: $CANDIDATES + GitHub Fallback 3.38.0"
+            echo "ALL FLUTTER VERSIONS FAILED"
+            echo "Tried versions: $CANDIDATES"
             exit 1
           fi
 
           echo "flutter_version_used=$FLUTTER_VERSION_USED" >> $GITHUB_OUTPUT
           echo "fa_version_used=$FA_VERSION_USED" >> $GITHUB_OUTPUT
 
-      - name: Upload Artifact
+      - name: Upload APK as Release Asset
         if: steps.build_retry.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: apk-${{ inputs.jobId }}
-          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
-          retention-days: 7
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_PATH="${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk"
+          TAG="apk-${{ inputs.jobId }}"
+          gh release create "$TAG" "$APK_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "APK Build ${{ inputs.jobId }}" \
+            --notes "Auto-generated build artifact." \
+            --prerelease
 
       - name: Build Success Summary
         if: steps.build_retry.outcome == 'success'
         run: |
-          echo "✅ BUILD BERHASIL"
+          echo "BUILD SUCCEEDED"
           echo "Flutter Version: ${{ steps.build_retry.outputs.flutter_version_used }}"
           echo "font_awesome_flutter Version: ${{ steps.build_retry.outputs.fa_version_used }}"
           echo "APK Path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk"
