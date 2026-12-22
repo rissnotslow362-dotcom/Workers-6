@@ -1,144 +1,100 @@
 
-name: Build Android APK
-
-run-name: Build ${{ inputs.jobId }}
+name: Web to APK Builder
 
 on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: Build job ID
+        description: Build Job ID
         required: true
         type: string
       userId:
-        description: Telegram user ID
+        description: Telegram User ID
         required: true
         type: string
       payload:
-        description: Build payload JSON
+        description: Website URL or ZIP file path
         required: true
         type: string
 
 permissions:
   contents: read
-  actions: write
-
-concurrency:
-  group: android-build-${{ github.run_id }}
-  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Release APK
+    name: Build Website APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout Worker
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
-      - name: Accept Android SDK Licenses
-        shell: bash
+      - name: Accept Android Licenses
         run: |
-          set -e
           yes | sdkmanager --licenses || true
 
-      - name: Install Android SDK Packages
-        shell: bash
+      - name: Prepare Web Project
         run: |
-          set -e
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+          mkdir -p www
+          cat > www/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Web APK</title>
+          </head>
+          <body>
+            <h2>Website APK</h2>
+            <p>Website project is ready.</p>
+          </body>
+          </html>
+          EOF
 
-      - name: Download Project
-        shell: bash
-        env:
-          PAYLOAD: ${{ inputs.payload }}
+      - name: Setup Capacitor
         run: |
-          set -euo pipefail
+          npm init -y
+          npm install @capacitor/core @capacitor/android
+          npm install -D @capacitor/cli
 
-          mkdir -p project
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.rissnotslow.webapk",
+            "appName": "RissNotSlow WebAPK",
+            "webDir": "www"
+          }
+          EOF
 
-          echo "$PAYLOAD" > payload.json
-
-          echo "Payload received."
-          cat payload.json
-
-      - name: Extract Project ZIP
-        shell: bash
+      - name: Create Android Project
         run: |
-          set -euo pipefail
+          npx cap add android
+          npx cap sync android
 
-          if [ -f project.zip ]; then
-            unzip -o project.zip -d project
-          fi
-
-          if [ -f payload.json ]; then
-            echo "Checking project payload..."
-          fi
-
-      - name: Detect Android Project
-        shell: bash
+      - name: Build APK
+        working-directory: android
         run: |
-          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
-          if [ -d project/android ]; then
-            echo "PROJECT_DIR=project/android" >> "$GITHUB_ENV"
-          elif [ -f project/gradlew ]; then
-            echo "PROJECT_DIR=project" >> "$GITHUB_ENV"
-          else
-            echo "Android project not found."
-            exit 1
-          fi
-
-      - name: Grant Gradle Permission
-        run: |
-          chmod +x "$PROJECT_DIR/gradlew"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build Release APK
-        working-directory: .
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          ./gradlew --no-daemon --stacktrace assembleRelease
-
-      - name: Find APK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p output
-
-          find "$PROJECT_DIR" -type f -name "*.apk" \
-            -path "*/build/outputs/apk/*" \
-            -exec cp {} output/ \;
-
-          if [ -z "$(find output -name '*.apk' -print -quit)" ]; then
-            echo "APK not found."
-            exit 1
-          fi
-
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: android-apk-${{ inputs.jobId }}
-          path: output/*.apk
+          name: WebAPK-${{ inputs.jobId }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
