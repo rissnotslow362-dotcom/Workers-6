@@ -28,34 +28,67 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download Project ZIP
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          URL=$(echo '${{ inputs.payload }}' | jq -r '.zipAssetUrl')
-          curl -L \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+          URL=$(printf '%s' "$PAYLOAD" | jq -r '.zipAssetUrl // empty')
+          if [ -z "$URL" ]; then
+            echo "::error::zipAssetUrl kosong di payload"
+            exit 1
+          fi
+
+          if ! curl -fL --retry 3 \
+            -H "Authorization: token $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
-            -o project.zip "$URL"
+            -o project.zip "$URL"; then
+            echo "::error::Gagal mengunduh ZIP (cek URL asset / izin token)"
+            exit 1
+          fi
+
+          if ! python3 -m zipfile -t project.zip >/dev/null 2>&1; then
+            echo "::error::File yang diunduh bukan ZIP yang valid"
+            exit 1
+          fi
 
           mkdir -p project
+          unzip -qq -o project.zip -d project || python3 -m zipfile -e project.zip project/
 
-          unzip -qq project.zip -d project 2>/dev/null \
-            || python3 -m zipfile -e project.zip project/ 2>/dev/null \
-            || unzip project.zip -d project \
-            || true
+          find_pubspec() {
+            find project -type f -iname "pubspec.yaml" -not -path "*/__MACOSX/*" \
+              -not -path "*/.*" -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-
+          }
 
-          chmod -R 755 project
+          # Kalau di dalam ZIP masih ada ZIP lagi, ekstrak (maksimal 2 lapis)
+          for LEVEL in 1 2; do
+            [ -n "$(find_pubspec)" ] && break
+            find project -type f -iname "*.zip" -not -path "*/__MACOSX/*" -print0 |
+              while IFS= read -r -d '' Z; do
+                echo "Ekstrak ZIP di dalam ZIP: $Z"
+                unzip -qq -o "$Z" -d "${Z%.*}_extracted" || true
+                rm -f "$Z"
+              done
+          done
 
-          PUBSPEC=$(find project -type f -iname "pubspec.yaml" | head -1)
+          chmod -R u+rwX,go+rX project
+
+          PUBSPEC=$(find_pubspec)
           if [ -z "$PUBSPEC" ]; then
-            echo "pubspec.yaml tidak ditemukan di dalam ZIP"
-            ls -la project/
+            echo "=== Isi ZIP ==="
+            find project -maxdepth 4 -not -path "*/.git/*" | head -100
+            if [ -n "$(find project -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) | head -1)" ]; then
+              echo "::error::Ini proyek Android native (Gradle), bukan Flutter. Kirim ke build mode Android."
+            else
+              echo "::error::pubspec.yaml tidak ada di ZIP. ZIP ulang folder proyek Flutter yang berisi pubspec.yaml, lib/ dan android/."
+            fi
             exit 1
           fi
 
           PROJECT_ROOT=$(cd "$(dirname "$PUBSPEC")" && pwd)
-          echo "PROJECT_ROOT=$PROJECT_ROOT" >> $GITHUB_ENV
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
           echo "Proyek ditemukan di: $PROJECT_ROOT"
           echo "Struktur:"
           ls -la "$PROJECT_ROOT/" | head -15
@@ -889,7 +922,8 @@ jobs:
               refresh_local_properties
 
               PUB_LOG=$(mktemp)
-              if ! fvm flutter pub get 2>&1 | tee "$PUB_LOG"; then
+              fvm flutter pub get 2>&1 | tee "$PUB_LOG"
+              if [ "${PIPESTATUS[0]}" -ne 0 ]; then
                 echo "flutter pub get gagal, coba versi berikutnya..."
                 continue
               fi
